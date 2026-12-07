@@ -25,17 +25,26 @@ resource "cortexcloud_cloud_manual_integration_instance" "aws_account" {
     account_name = "production"
 
     # The role Cortex Cloud assumes, and the external ID that guards it.
-    role_arn    = "arn:aws:iam::123456789012:role/CortexCloudAccess"
-    external_id = "5f3c1d90-6a4e-4f2b-9c8d-1e7a2b3c4d5e"
+    role_arn                 = "arn:aws:iam::123456789012:role/CortexCloudAccess"
+    external_id              = "5f3c1d90-6a4e-4f2b-9c8d-1e7a2b3c4d5e"
+    outpost_scanner_role_arn = "arn:aws:iam::123456789012:role/CortexCloudScanner"
   }
 
   additional_capabilities = {
     xsiam_analytics         = true
     agentless_disk_scanning = true
 
+    # Enabling registry_scanning, serverless_scanning or
+    # data_security_posture_management also requires
+    # manual_details.outpost_scanner_role_arn, the ARN of the scanner role.
+
     # Required. Set it to true only alongside registry_scanning_options:
     # the platform refuses either one without the other.
-    registry_scanning = false
+    registry_scanning         = true
+    registry_scanning_options = { type = "ALL" }
+
+    serverless_scanning              = true
+    data_security_posture_management = true
   }
 
   collection_configuration = {

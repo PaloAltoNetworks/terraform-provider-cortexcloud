@@ -30,15 +30,41 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-log/tflog"
 )
 
 // Ensure the implementation satisfies the expected interfaces.
 var (
-	_ resource.Resource                = &CloudManualIntegrationInstanceResource{}
-	_ resource.ResourceWithImportState = &CloudManualIntegrationInstanceResource{}
+	_ resource.Resource                   = &CloudManualIntegrationInstanceResource{}
+	_ resource.ResourceWithImportState    = &CloudManualIntegrationInstanceResource{}
+	_ resource.ResourceWithValidateConfig = &CloudManualIntegrationInstanceResource{}
 )
+
+// outpostScannerRoleCapabilities are the additional_capabilities toggles that,
+// on AWS, run under the scanner role and so require
+// manual_details.outpost_scanner_role_arn. Taken from the manual onboarding
+// contract (Cloud Onboarding Overview, "Step 3 -- Populate the manual_details
+// section"), which lists the role as required when "registry scanning,
+// serverless scanning, or data security posture management is enabled".
+//
+// The schema descriptions, ValidateConfig and the tests all read this one list
+// so that they cannot drift apart.
+var outpostScannerRoleCapabilities = []string{
+	"registry_scanning",
+	"serverless_scanning",
+	"data_security_posture_management",
+}
+
+// outpostScannerRoleRequirement is the sentence each triggering capability
+// carries in its description.
+const outpostScannerRoleRequirement = "On AWS, enabling it also requires manual_details.outpost_scanner_role_arn."
+
+// outpostScannerRoleRequirementMarkdown is outpostScannerRoleRequirement for
+// the Markdown description.
+const outpostScannerRoleRequirementMarkdown = "On AWS, enabling it also requires " +
+	"`manual_details.outpost_scanner_role_arn`."
 
 // manualProvisioningMethod is what the platform reports for a connector that
 // was onboarded manually, and so the only provisioning method this resource
@@ -147,7 +173,9 @@ func (r *CloudManualIntegrationInstanceResource) Schema(ctx context.Context, req
 			"`eventhub_audit_client_id`, " +
 			"`azure_audit_eventhub_consumer_group_name`, " +
 			"`storage_account_name` |\n" +
-			"| **Deployment** | `outpost_scanner_role_arn` | " +
+			"| **Deployment** | `outpost_scanner_role_arn` (required when " +
+			"`additional_capabilities.registry_scanning`, `additional_capabilities.serverless_scanning` or " +
+			"`additional_capabilities.data_security_posture_management` is enabled) | " +
 			"`resource_group_name`, `resource_group_location`, " +
 			"`ads_image_gallery_resource_id` |\n" +
 			"| **Both clouds** | `account_id`, `account_name` | |\n\n" +
@@ -311,9 +339,16 @@ func (r *CloudManualIntegrationInstanceResource) Schema(ctx context.Context, req
 					"in `manual_details` only.\n\n" +
 					"The remaining members appear in both. This attribute is " +
 					"never sent back to the platform.",
-				Computed:      true,
-				Attributes:    manualDetailsReadAttributes(),
-				PlanModifiers: []planmodifier.Object{objectplanmodifier.UseStateForUnknown()},
+				Computed:   true,
+				Attributes: manualDetailsReadAttributes(),
+				// Not the stock UseStateForUnknown the attributes above use.
+				// This one is rewritten from the platform's reply after every
+				// write, and the reported role ARN, external ID and scanner
+				// role follow manual_details. Promising the old value while
+				// manual_details changes fails the apply with "inconsistent
+				// values for sensitive attribute". It still holds the state
+				// value while manual_details is unchanged.
+				PlanModifiers: []planmodifier.Object{reportedDetailsUnknownWhenManualDetailsChange()},
 			},
 			// Required by the API contract. Nothing was invented here before:
 			// {} and registry_scanning = false were measured to store
@@ -367,9 +402,11 @@ func (r *CloudManualIntegrationInstanceResource) Schema(ctx context.Context, req
 					// costs one line.
 					"registry_scanning": schema.BoolAttribute{
 						Description: "Whether to enable container registry scanning. " +
-							"Enabling it also requires registry_scanning_options.",
+							"Enabling it also requires registry_scanning_options. " +
+							outpostScannerRoleRequirement,
 						MarkdownDescription: "Whether to enable container registry scanning. " +
-							"Enabling it also requires `registry_scanning_options`.",
+							"Enabling it also requires `registry_scanning_options`. " +
+							outpostScannerRoleRequirementMarkdown,
 						Required: true,
 					},
 					"registry_scanning_options": schema.SingleNestedAttribute{
@@ -408,10 +445,11 @@ func (r *CloudManualIntegrationInstanceResource) Schema(ctx context.Context, req
 						PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 					},
 					"serverless_scanning": schema.BoolAttribute{
-						Description:   "Whether to enable serverless function scanning.",
-						Optional:      true,
-						Computed:      true,
-						PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
+						Description:         "Whether to enable serverless function scanning. " + outpostScannerRoleRequirement,
+						MarkdownDescription: "Whether to enable serverless function scanning. " + outpostScannerRoleRequirementMarkdown,
+						Optional:            true,
+						Computed:            true,
+						PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 					},
 					"agentless_disk_scanning": schema.BoolAttribute{
 						Description:   "Whether to enable agentless disk scanning.",
@@ -420,7 +458,10 @@ func (r *CloudManualIntegrationInstanceResource) Schema(ctx context.Context, req
 						PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 					},
 					"data_security_posture_management": schema.BoolAttribute{
-						Description:   "Whether to enable data security posture management.",
+						Description: "Whether to enable data security posture management. " +
+							outpostScannerRoleRequirement,
+						MarkdownDescription: "Whether to enable data security posture management. " +
+							outpostScannerRoleRequirementMarkdown,
 						Optional:      true,
 						Computed:      true,
 						PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
@@ -688,9 +729,19 @@ func manualDetailsWriteAttributes() map[string]schema.Attribute {
 			Optional:    true,
 			Sensitive:   true,
 		},
+		// Required on AWS when any of outpostScannerRoleCapabilities is true.
+		// Enforced in ValidateConfig rather than here, because the rule spans
+		// cloud_provider and additional_capabilities.
 		"outpost_scanner_role_arn": schema.StringAttribute{
-			Description: "(AWS) The role the outpost scanner assumes.",
-			Optional:    true,
+			Description: "(AWS) The role the outpost scanner assumes. Required " +
+				"when additional_capabilities.registry_scanning, " +
+				"additional_capabilities.serverless_scanning or additional_capabilities.data_security_posture_management " +
+				"is enabled.",
+			MarkdownDescription: "(AWS) The role the outpost scanner assumes. " +
+				"Required when `additional_capabilities.registry_scanning`, " +
+				"`additional_capabilities.serverless_scanning` or `additional_capabilities.data_security_posture_management` " +
+				"is enabled.",
+			Optional: true,
 		},
 		"cloudtrail_role": schema.StringAttribute{
 			Description: "(AWS) The role Cortex Cloud assumes to read CloudTrail. " +
@@ -844,6 +895,137 @@ func manualDetailsSharedAzureAttributes() map[string]schema.StringAttribute {
 			Optional:    true,
 		},
 	}
+}
+
+// ValidateConfig enforces the cross-attribute rules that no single attribute
+// validator can express, so they fail at plan time instead of during apply.
+func (r *CloudManualIntegrationInstanceResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	validateOutpostScannerRole(ctx, req.Config, &resp.Diagnostics)
+}
+
+// validateOutpostScannerRole requires manual_details.outpost_scanner_role_arn
+// on AWS whenever any of outpostScannerRoleCapabilities is true.
+//
+// The resource leaves some pairings to the platform (automation with its log
+// level, registry_scanning with its options) because the platform's 422 for
+// them was measured and is clear. This rule is enforced here on purpose:
+// it comes from the published contract, and we have no captured platform
+// refusal for it. Without that we cannot tell whether a missing role is
+// refused, accepted and broken later, or silently ignored, and a refused
+// create on this resource can leave a PENDING onboarding record behind.
+// A plan-time error avoids all three.
+//
+// Values are read path by path as framework types rather than decoded into the
+// model, because the model's *bool fields cannot hold an unknown value, and an
+// unknown value is legal here: the toggle or the role ARN may come from
+// another resource in the same apply. The rule is skipped while anything it
+// depends on is unknown; the framework validates again once it is known.
+//
+// A null toggle counts as disabled, as the platform defaults every capability
+// to false. An empty role ARN counts as missing, because the identifiers call
+// returns every manual_details member as "" and that is the value a
+// practitioner is most likely to paste in unchanged.
+func validateOutpostScannerRole(ctx context.Context, config tfsdk.Config, diagnostics *diag.Diagnostics) {
+	var cloudProvider types.String
+
+	if diags := config.GetAttribute(ctx, path.Root("cloud_provider"), &cloudProvider); diags.HasError() {
+		diagnostics.Append(diags...)
+
+		return
+	}
+
+	if cloudProvider.IsUnknown() || cloudProvider.ValueString() != enums.CloudProviderAWS.String() {
+		return
+	}
+
+	capabilitiesPath := path.Root("additional_capabilities")
+
+	var capabilities types.Object
+
+	if diags := config.GetAttribute(ctx, capabilitiesPath, &capabilities); diags.HasError() {
+		diagnostics.Append(diags...)
+
+		return
+	}
+
+	if capabilities.IsNull() || capabilities.IsUnknown() {
+		return
+	}
+
+	enabled := make([]string, 0, len(outpostScannerRoleCapabilities))
+
+	for _, name := range outpostScannerRoleCapabilities {
+		var toggle types.Bool
+
+		if diags := config.GetAttribute(ctx, capabilitiesPath.AtName(name), &toggle); diags.HasError() {
+			diagnostics.Append(diags...)
+
+			return
+		}
+
+		if toggle.IsUnknown() {
+			return
+		}
+
+		if toggle.ValueBool() {
+			enabled = append(enabled, "additional_capabilities."+name)
+		}
+	}
+
+	if len(enabled) == 0 {
+		return
+	}
+
+	detailsPath := path.Root("manual_details")
+
+	var details types.Object
+
+	if diags := config.GetAttribute(ctx, detailsPath, &details); diags.HasError() {
+		diagnostics.Append(diags...)
+
+		return
+	}
+
+	if details.IsUnknown() {
+		return
+	}
+
+	rolePath := detailsPath.AtName("outpost_scanner_role_arn")
+
+	role := types.StringNull()
+
+	if details.IsNull() == false {
+		if diags := config.GetAttribute(ctx, rolePath, &role); diags.HasError() {
+			diagnostics.Append(diags...)
+
+			return
+		}
+	}
+
+	if role.IsUnknown() || (role.IsNull() == false && role.ValueString() != "") {
+		return
+	}
+
+	triggers := make([]string, 0, len(outpostScannerRoleCapabilities))
+
+	for _, name := range outpostScannerRoleCapabilities {
+		triggers = append(triggers, "additional_capabilities."+name)
+	}
+
+	diagnostics.AddAttributeError(
+		rolePath,
+		"Missing Required Attribute",
+		fmt.Sprintf(
+			"manual_details.outpost_scanner_role_arn is required when cloud_provider is %q "+
+				"and any of %s is true. Enabled in this configuration: %s.\n\n"+
+				"Set it to the ARN of the scanner role that trusts the ScannerRoleArn "+
+				"principals returned by the manual connector identifiers call, or disable "+
+				"those capabilities.",
+			enums.CloudProviderAWS.String(),
+			strings.Join(triggers, ", "),
+			strings.Join(enabled, ", "),
+		),
+	)
 }
 
 // Configure adds the provider-configured client to the resource.

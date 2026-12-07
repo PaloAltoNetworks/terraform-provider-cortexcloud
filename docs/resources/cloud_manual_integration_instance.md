@@ -12,7 +12,7 @@ description: |-
   |---|---|---|
   | **Identity** | `role_arn`, `external_id`, `organization_id` | `tenant_id`, `subscription_id` |
   | **Audit logs** | `cloudtrail_role`, `sqs_url` | `eventhub_name`, `eventhub_namespace`, `eventhub_resource_group_name`, `eventhub_audit_client_id`, `azure_audit_eventhub_consumer_group_name`, `storage_account_name` |
-  | **Deployment** | `outpost_scanner_role_arn` | `resource_group_name`, `resource_group_location`, `ads_image_gallery_resource_id` |
+  | **Deployment** | `outpost_scanner_role_arn` (required when `additional_capabilities.registry_scanning`, `additional_capabilities.serverless_scanning` or `additional_capabilities.data_security_posture_management` is enabled) | `resource_group_name`, `resource_group_location`, `ads_image_gallery_resource_id` |
   | **Both clouds** | `account_id`, `account_name` | |
   These values are produced by the cloud-side deployment. The Cortex Cloud API returns them from its manual connector identifiers call, so take them from there rather than assembling them by hand.
 ---
@@ -33,7 +33,7 @@ Every field below is also labelled `(AWS)`, `(Azure)` or `(AWS and Azure)` in it
 |---|---|---|
 | **Identity** | `role_arn`, `external_id`, `organization_id` | `tenant_id`, `subscription_id` |
 | **Audit logs** | `cloudtrail_role`, `sqs_url` | `eventhub_name`, `eventhub_namespace`, `eventhub_resource_group_name`, `eventhub_audit_client_id`, `azure_audit_eventhub_consumer_group_name`, `storage_account_name` |
-| **Deployment** | `outpost_scanner_role_arn` | `resource_group_name`, `resource_group_location`, `ads_image_gallery_resource_id` |
+| **Deployment** | `outpost_scanner_role_arn` (required when `additional_capabilities.registry_scanning`, `additional_capabilities.serverless_scanning` or `additional_capabilities.data_security_posture_management` is enabled) | `resource_group_name`, `resource_group_location`, `ads_image_gallery_resource_id` |
 | **Both clouds** | `account_id`, `account_name` | |
 
 These values are produced by the cloud-side deployment. The Cortex Cloud API returns them from its manual connector identifiers call, so take them from there rather than assembling them by hand.
@@ -68,17 +68,26 @@ resource "cortexcloud_cloud_manual_integration_instance" "aws_account" {
     account_name = "production"
 
     # The role Cortex Cloud assumes, and the external ID that guards it.
-    role_arn    = "arn:aws:iam::123456789012:role/CortexCloudAccess"
-    external_id = "5f3c1d90-6a4e-4f2b-9c8d-1e7a2b3c4d5e"
+    role_arn                 = "arn:aws:iam::123456789012:role/CortexCloudAccess"
+    external_id              = "5f3c1d90-6a4e-4f2b-9c8d-1e7a2b3c4d5e"
+    outpost_scanner_role_arn = "arn:aws:iam::123456789012:role/CortexCloudScanner"
   }
 
   additional_capabilities = {
     xsiam_analytics         = true
     agentless_disk_scanning = true
 
+    # Enabling registry_scanning, serverless_scanning or
+    # data_security_posture_management also requires
+    # manual_details.outpost_scanner_role_arn, the ARN of the scanner role.
+
     # Required. Set it to true only alongside registry_scanning_options:
     # the platform refuses either one without the other.
-    registry_scanning = false
+    registry_scanning         = true
+    registry_scanning_options = { type = "ALL" }
+
+    serverless_scanning              = true
+    data_security_posture_management = true
   }
 
   collection_configuration = {
@@ -343,17 +352,17 @@ The remaining members appear in both. This attribute is never sent back to the p
 
 Required:
 
-- `registry_scanning` (Boolean) Whether to enable container registry scanning. Enabling it also requires `registry_scanning_options`.
+- `registry_scanning` (Boolean) Whether to enable container registry scanning. Enabling it also requires `registry_scanning_options`. On AWS, enabling it also requires `manual_details.outpost_scanner_role_arn`.
 
 Optional:
 
 - `agentless_disk_scanning` (Boolean) Whether to enable agentless disk scanning.
 - `automation` (Boolean) Whether to enable automation.
 - `automation_log_level` (String) How much detail automation logs: `OFF`, `Debug` or `Verbose`. Note that the console displays this setting as `Off`, which is **not** the value the API accepts: the API takes `OFF`.
-- `data_security_posture_management` (Boolean) Whether to enable data security posture management.
+- `data_security_posture_management` (Boolean) Whether to enable data security posture management. On AWS, enabling it also requires `manual_details.outpost_scanner_role_arn`.
 - `kubernetes_security` (Boolean) Whether to enable Kubernetes security.
 - `registry_scanning_options` (Attributes) The scope of container registry scanning. (see [below for nested schema](#nestedatt--additional_capabilities--registry_scanning_options))
-- `serverless_scanning` (Boolean) Whether to enable serverless function scanning.
+- `serverless_scanning` (Boolean) Whether to enable serverless function scanning. On AWS, enabling it also requires `manual_details.outpost_scanner_role_arn`.
 - `upload_files_to_wildfire` (Boolean) Whether to upload files to WildFire for analysis.
 - `xsiam_analytics` (Boolean) Whether to enable analytics over the connector's data.
 
@@ -408,7 +417,7 @@ Optional:
 - `eventhub_resource_group_name` (String) (Azure) The resource group of the audit-log Event Hub.
 - `external_id` (String, Sensitive) (AWS) The external ID that guards the assumed role.
 - `organization_id` (String) (AWS) The organization the onboarded account belongs to.
-- `outpost_scanner_role_arn` (String) (AWS) The role the outpost scanner assumes.
+- `outpost_scanner_role_arn` (String) (AWS) The role the outpost scanner assumes. Required when `additional_capabilities.registry_scanning`, `additional_capabilities.serverless_scanning` or `additional_capabilities.data_security_posture_management` is enabled.
 - `resource_group_location` (String) (Azure) The location of the resource group.
 - `resource_group_name` (String) (Azure) The resource group Cortex Cloud deploys into.
 - `role_arn` (String) (AWS) The role Cortex Cloud assumes.

@@ -15,7 +15,7 @@ terraform {
   required_providers {
     cortexcloud = {
       source  = "paloaltonetworks/cortexcloud"
-      version = "1.0.16"
+      version = "1.0.17"
     }
   }
 }
@@ -195,6 +195,14 @@ provider "cortexcloud" {
 
 	Can also be configured using the `CORTEXCLOUD_SKIP_SSL_VERIFY` environment variable.
 ## Release Notes
+
+### v1.0.17
+
+#### Enhancements
+* `cortexcloud_cloud_manual_integration_instance` now requires `manual_details.outpost_scanner_role_arn` for AWS when `additional_capabilities.registry_scanning`, `additional_capabilities.serverless_scanning` or `additional_capabilities.data_security_posture_management` is `true`, as the Cortex Cloud manual onboarding API documents. A configuration that omits it, or sets it to an empty string, now fails at `terraform plan` instead of being sent to Cortex Cloud. Azure connectors are not affected. If an existing AWS configuration enables one of these capabilities without the scanner role, add the ARN of the scanner role you created for it
+
+#### Bug Fixes
+* Fixed `cortexcloud_cloud_manual_integration_instance` failing an apply with "Provider produced inconsistent result after apply: .reported_manual_details: inconsistent values for sensitive attribute" when `manual_details` changes in the same apply, for example when its role ARN or external ID come from a CloudFormation stack that is updated or replaced. `reported_manual_details` is now planned as unknown whenever `manual_details` changes, and still keeps its prior value otherwise
 
 ### v1.0.16
 
